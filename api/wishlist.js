@@ -6,6 +6,15 @@ const SHOPIFY_TOKEN = process.env.SHOPIFY_ACCESS_TOKEN;
 const ALLOWED_ORIGIN = process.env.ALLOWED_ORIGIN || '*';
 const API_SECRET = process.env.WISHLIST_API_SECRET || '';
 
+// BusinessOnBot Smart Automation — "Custom Webhook" trigger URL.
+// Create this in BusinessOnBot dashboard > Smart Automation > Create Automation
+// > Trigger Type: Custom Webhook. Set the 5-hour delay + WhatsApp template
+// there — BusinessOnBot handles the timing, this endpoint just fires the event.
+const BUSINESSONBOT_WEBHOOK_URL = process.env.BUSINESSONBOT_WEBHOOK_URL || '';
+// Public storefront domain used to build a product link inside the WhatsApp
+// template (defaults to the myshopify.com domain if not set separately).
+const STOREFRONT_URL = process.env.STOREFRONT_URL || `https://${SHOPIFY_STORE}`;
+
 // ─── Shopify GraphQL helper ───────────────────────────────────────────────────
 async function gql(query, variables = {}) {
   const res = await fetch(
@@ -124,10 +133,65 @@ async function addToWishlist(req, res) {
   const errors = data.metaobjectCreate.userErrors;
   if (errors.length) return res.status(400).json({ error: errors });
 
+  // Fire the BusinessOnBot Custom Webhook so its Smart Automation can send
+  // the delayed WhatsApp template message. This never blocks or fails the
+  // wishlist add itself — a webhook outage should not break the feature.
+  await notifyBusinessOnBot({
+    phone: cleanPhone,
+    customer_name,
+    product_id,
+    product_title,
+    product_handle,
+    variant_id,
+    product_image,
+    product_price,
+    added_at: new Date().toISOString(),
+  });
+
   return res.status(201).json({
     success: true,
     id: data.metaobjectCreate.metaobject.id,
   });
+}
+
+// ─── BusinessOnBot Custom Webhook notification ────────────────────────────────
+// Sends the wishlist event to BusinessOnBot's Smart Automation webhook. The
+// 5-hour delay and the WhatsApp template itself are configured entirely on
+// the BusinessOnBot dashboard (Smart Automation > Custom Webhook trigger),
+// so this function's only job is to pass along the fields the automation's
+// template variables are mapped to.
+async function notifyBusinessOnBot(entry) {
+  if (!BUSINESSONBOT_WEBHOOK_URL) return; // not configured yet — no-op
+
+  const payload = {
+    phone: entry.phone,
+    customer_name: entry.customer_name || '',
+    product_id: String(entry.product_id),
+    product_title: entry.product_title || '',
+    product_handle: entry.product_handle || '',
+    product_image: entry.product_image || '',
+    product_price: entry.product_price || '',
+    product_url: entry.product_handle ? `${STOREFRONT_URL}/products/${entry.product_handle}` : '',
+    added_at: entry.added_at,
+  };
+
+  try {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 5000);
+    const res = await fetch(BUSINESSONBOT_WEBHOOK_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    });
+    clearTimeout(timeout);
+    if (!res.ok) {
+      console.error('[BusinessOnBot webhook] non-OK response:', res.status, await res.text());
+    }
+  } catch (err) {
+    // Log only — a failed/slow webhook call must never fail the wishlist add.
+    console.error('[BusinessOnBot webhook] failed:', err.message);
+  }
 }
 
 // ─── Get wishlist by phone ────────────────────────────────────────────────────
