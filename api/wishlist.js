@@ -17,6 +17,10 @@ const BUSINESSONBOT_PLATFORM = process.env.BUSINESSONBOT_PLATFORM || 'sumannathw
 // Public storefront domain used to build a product link inside the WhatsApp
 // template (defaults to the myshopify.com domain if not set separately).
 const STOREFRONT_URL = process.env.STOREFRONT_URL || `https://${SHOPIFY_STORE}`;
+// Only one BusinessOnBot webhook fires per phone within this many hours —
+// matches the automation's 5hr delay so a customer gets one consolidated
+// reminder per session instead of one message per product added.
+const WEBHOOK_WINDOW_HOURS = Number(process.env.WEBHOOK_WINDOW_HOURS || 5);
 
 // ─── Shopify GraphQL helper ───────────────────────────────────────────────────
 async function gql(query, variables = {}) {
@@ -136,24 +140,43 @@ async function addToWishlist(req, res) {
   const errors = data.metaobjectCreate.userErrors;
   if (errors.length) return res.status(400).json({ error: errors });
 
-  // Fire the BusinessOnBot Custom Webhook so its Smart Automation can send
-  // the delayed WhatsApp template message. This never blocks or fails the
-  // wishlist add itself — a webhook outage should not break the feature.
-  await notifyBusinessOnBot({
-    phone: cleanPhone,
-    customer_name,
-    product_id,
-    product_title,
-    product_handle,
-    variant_id,
-    product_image,
-    product_price,
-    added_at: new Date().toISOString(),
-  });
+  // Debounce: if this customer already has another wishlist entry within
+  // the last WEBHOOK_WINDOW_HOURS, a WhatsApp reminder is already queued
+  // for them — skip firing a second webhook so they don't get one message
+  // per product. Most companies send a single "items waiting for you"
+  // reminder per session, not one per SKU.
+  const alreadyTriggered = await hasRecentEntry(cleanPhone, String(product_id), WEBHOOK_WINDOW_HOURS);
+  if (!alreadyTriggered) {
+    await notifyBusinessOnBot({
+      phone: cleanPhone,
+      customer_name,
+      product_id,
+      product_title,
+      product_handle,
+      variant_id,
+      product_image,
+      product_price,
+      added_at: new Date().toISOString(),
+    });
+  }
 
   return res.status(201).json({
     success: true,
     id: data.metaobjectCreate.metaobject.id,
+  });
+}
+
+// True if this phone already has another wishlist entry (besides the one
+// just created for excludeProductId) added within the last `hours` hours —
+// meaning a reminder webhook has already been fired for this customer and
+// a second one should be skipped.
+async function hasRecentEntry(phone, excludeProductId, hours) {
+  const entries = await fetchEntriesByPhone(phone);
+  const cutoff = Date.now() - hours * 60 * 60 * 1000;
+  return entries.some(e => {
+    if (e.product_id === excludeProductId) return false;
+    const addedAt = new Date(e.added_at).getTime();
+    return addedAt >= cutoff;
   });
 }
 
@@ -166,20 +189,10 @@ async function addToWishlist(req, res) {
 async function notifyBusinessOnBot(entry) {
   if (!BUSINESSONBOT_WEBHOOK_URL) return; // not configured yet — no-op
 
-  const product_url = entry.product_handle
-    ? `${STOREFRONT_URL}/products/${entry.product_handle}`
-    : '';
-
-  // BusinessOnBot's Custom Webhook trigger requires this exact shape —
-  // { platform, phone, variables: { <name>: <value> }, noOfVariables }.
-  // The keys inside "variables" must match the custom variable names
-  // configured on the automation exactly — customername → {{1}},
-  // producttitle → {{2}}, producturl → {{3}}. A mismatched key name (even
-  // just an underscore) gets rejected with "Body variables is missing".
+  // Template now hardcodes the wishlist page link directly in the body text,
+  // so only the customer's name needs to be passed as a variable.
   const variables = {
     customername: entry.customer_name || '',
-    producttitle: entry.product_title || '',
-    producturl: product_url,
   };
 
   const payload = {
