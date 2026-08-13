@@ -11,6 +11,9 @@ const API_SECRET = process.env.WISHLIST_API_SECRET || '';
 // > Trigger Type: Custom Webhook. Set the 5-hour delay + WhatsApp template
 // there — BusinessOnBot handles the timing, this endpoint just fires the event.
 const BUSINESSONBOT_WEBHOOK_URL = process.env.BUSINESSONBOT_WEBHOOK_URL || '';
+// The "platform" identifier BusinessOnBot's dashboard shows in the sample
+// payload for this automation (e.g. "sumannathwani") — must match exactly.
+const BUSINESSONBOT_PLATFORM = process.env.BUSINESSONBOT_PLATFORM || 'sumannathwani';
 // Public storefront domain used to build a product link inside the WhatsApp
 // template (defaults to the myshopify.com domain if not set separately).
 const STOREFRONT_URL = process.env.STOREFRONT_URL || `https://${SHOPIFY_STORE}`;
@@ -163,16 +166,27 @@ async function addToWishlist(req, res) {
 async function notifyBusinessOnBot(entry) {
   if (!BUSINESSONBOT_WEBHOOK_URL) return; // not configured yet — no-op
 
+  const product_url = entry.product_handle
+    ? `${STOREFRONT_URL}/products/${entry.product_handle}`
+    : '';
+
+  // BusinessOnBot's Custom Webhook trigger requires this exact shape —
+  // { platform, phone, variables: { <name>: <value> }, noOfVariables }.
+  // The keys inside "variables" must match the custom variable names
+  // configured on the automation exactly — customername → {{1}},
+  // producttitle → {{2}}, producturl → {{3}}. A mismatched key name (even
+  // just an underscore) gets rejected with "Body variables is missing".
+  const variables = {
+    customername: entry.customer_name || '',
+    producttitle: entry.product_title || '',
+    producturl: product_url,
+  };
+
   const payload = {
+    platform: BUSINESSONBOT_PLATFORM,
     phone: entry.phone,
-    customer_name: entry.customer_name || '',
-    product_id: String(entry.product_id),
-    product_title: entry.product_title || '',
-    product_handle: entry.product_handle || '',
-    product_image: entry.product_image || '',
-    product_price: entry.product_price || '',
-    product_url: entry.product_handle ? `${STOREFRONT_URL}/products/${entry.product_handle}` : '',
-    added_at: entry.added_at,
+    variables,
+    noOfVariables: Object.keys(variables).length,
   };
 
   try {
